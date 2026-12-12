@@ -30,3 +30,8 @@ Currently under development. Some features and hardware integration are still be
 
 ## About
 This is one of my projects while learning about Embedded Systems, IoT and Android development.
+## Download
+
+You can download the complete Android Studio project here:
+
+[Download Greenhouse_IOT Android Project](Greenhouse_IOT_app.zip)
