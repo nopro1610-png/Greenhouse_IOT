@@ -1,0 +1,507 @@
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <Servo.h>
+#include "DHT.h"
+
+// ==================== KẾT NỐI ====================
+HardwareSerial Serial2(PA3, PA2); // RX, TX
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+Servo roofServo;
+
+#define SERVO_PIN PA7
+#define LDR_PIN   PA0
+#define DHT_PIN   PA1
+#define SOIL_PIN  PA6
+
+#define LAMP_PIN  PA4
+#define PUMP_PIN  PB0
+#define FAN_PIN   PB1
+
+#define DHTTYPE DHT22
+DHT dht(DHT_PIN, DHTTYPE);
+
+// ==================== NGƯỠNG ====================
+// ADC càng cao thì càng tối theo mạch đang dùng.
+// Chưa hiệu chuẩn các ngưỡng này sang lux.
+const int LIGHT_ON_THRESHOLD  = 2300;
+const int LIGHT_OFF_THRESHOLD = 1700;
+const int ROOF_LIGHT_THRESHOLD = 1000; // Ngưỡng riêng cho mái, độc lập với đèn.
+
+// Bật quạt khi T >= 32°C HOẶC H > 90%.
+// Tắt quạt khi T <= 31°C VÀ H <= 74%.
+const float TEMP_FAN_ON  = 32.0;
+const float TEMP_FAN_OFF = 31.0;
+const float HUM_FAN_ON   = 90.0;
+const float HUM_FAN_OFF  = 74.0;
+
+// Phần trăm tương đối theo hiệu chuẩn cảm biến đất.
+const int SOIL_AIR_VAL   = 3300;
+const int SOIL_WATER_VAL = 2250;
+
+const int SOIL_START_PERCENT = 70;
+const int SOIL_STOP_PERCENT  = 80;
+
+const int ROOF_CLOSED_ANGLE = 0;
+const int ROOF_OPEN_ANGLE   = 90;
+
+// HIGH = bật theo mạch MOSFET hiện tại.
+const uint8_t PUMP_ACTIVE_LEVEL = HIGH;
+const uint8_t LAMP_ACTIVE_LEVEL = HIGH;
+const uint8_t FAN_ACTIVE_LEVEL  = HIGH;
+
+// ==================== THỜI GIAN ====================
+const unsigned long FAST_INTERVAL = 50;
+const unsigned long DHT_INTERVAL  = 2000;
+const unsigned long SEND_INTERVAL = 1000;
+const unsigned long LCD_INTERVAL  = 500;
+
+const unsigned long PUMP_ON_TIME  = 3000;
+const unsigned long PUMP_OFF_TIME = 7000;
+
+// ==================== TRẠNG THÁI ====================
+bool pumpAuto = true;
+bool lampAuto = true;
+bool fanAuto  = true;
+bool roofAuto = true; // Mái chỉ chạy theo ánh sáng khi ở chế độ tự động.
+
+bool pumpOn = false;
+bool lampOn = false;
+bool fanOn  = false;
+
+bool irrigationActive = false;
+
+unsigned long pumpTimer    = 0;
+unsigned long lastFastRead = 0;
+unsigned long lastDhtRead  = 0;
+unsigned long lastSend     = 0;
+unsigned long lastLcd      = 0;
+
+float temperature = NAN;
+float humidity    = NAN;
+
+int ldrValue = 0;
+bool lightReadingValid = false;
+
+int soilPercent = 0;
+int smoothRawSoil = 0;
+
+const int NUM_READINGS = 15;
+int soilReadings[NUM_READINGS];
+int readIndex = 0;
+long totalSoil = 0;
+
+String commandBuffer;
+bool commandOverflow = false;
+
+// ==================== ĐIỀU KHIỂN ĐẦU RA ====================
+void setPump(bool on) {
+  pumpOn = on;
+
+  digitalWrite(
+    PUMP_PIN,
+    on ? PUMP_ACTIVE_LEVEL
+       : (PUMP_ACTIVE_LEVEL == HIGH ? LOW : HIGH)
+  );
+}
+
+void setLamp(bool on) {
+  lampOn = on;
+
+  digitalWrite(
+    LAMP_PIN,
+    on ? LAMP_ACTIVE_LEVEL
+       : (LAMP_ACTIVE_LEVEL == HIGH ? LOW : HIGH)
+  );
+}
+
+void setFan(bool on) {
+  fanOn = on;
+
+  digitalWrite(
+    FAN_PIN,
+    on ? FAN_ACTIVE_LEVEL
+       : (FAN_ACTIVE_LEVEL == HIGH ? LOW : HIGH)
+  );
+}
+
+// ==================== ĐỌC ĐỘ ẨM ĐẤT ====================
+void updateSoil() {
+  totalSoil -= soilReadings[readIndex];
+  soilReadings[readIndex] = analogRead(SOIL_PIN);
+  totalSoil += soilReadings[readIndex];
+
+  readIndex = (readIndex + 1) % NUM_READINGS;
+  smoothRawSoil = totalSoil / NUM_READINGS;
+
+  soilPercent = constrain(
+    map(smoothRawSoil, SOIL_AIR_VAL, SOIL_WATER_VAL, 0, 100),
+    0, 100
+  );
+}
+
+// ==================== BƠM TỰ ĐỘNG ====================
+void updateAutomaticPump(unsigned long now) {
+  if (!pumpAuto) return;
+
+  // Đạt 80%: kết thúc đợt tưới ngay.
+  if (soilPercent >= SOIL_STOP_PERCENT) {
+    irrigationActive = false;
+
+    if (pumpOn) {
+      setPump(false);
+    }
+    return;
+  }
+
+  // Dưới 70%: bắt đầu tưới ngay.
+  if (!irrigationActive) {
+    if (soilPercent < SOIL_START_PERCENT) {
+      irrigationActive = true;
+      setPump(true);
+      pumpTimer = now;
+    }
+    return;
+  }
+
+  // Đang trong đợt tưới: bơm 3 giây, nghỉ 7 giây.
+  // Tiếp tục cả trong khoảng 70–80%.
+  if (pumpOn) {
+    if (now - pumpTimer >= PUMP_ON_TIME) {
+      setPump(false);
+      pumpTimer = now;
+    }
+  } else {
+    if (now - pumpTimer >= PUMP_OFF_TIME) {
+      setPump(true);
+      pumpTimer = now;
+    }
+  }
+}
+
+void enablePumpAuto(unsigned long now) {
+  // Không đặt lại chu kỳ nếu đã ở chế độ tự động.
+  if (pumpAuto) return;
+
+  pumpAuto = true;
+  irrigationActive = false;
+  setPump(false);
+  pumpTimer = now;
+}
+
+// ==================== ĐÈN VÀ MÁI ĐỘC LẬP ====================
+void applyLightControl() {
+  if (!lightReadingValid || !lampAuto) return;
+
+  if (ldrValue > LIGHT_ON_THRESHOLD) {
+    setLamp(true);
+  } else if (ldrValue < LIGHT_OFF_THRESHOLD) {
+    setLamp(false);
+  }
+  // Từ 1700 đến 2300: giữ nguyên trạng thái đèn.
+}
+
+void applyRoofControl() {
+  if (!lightReadingValid || !roofAuto) return;
+
+  if (ldrValue < ROOF_LIGHT_THRESHOLD) {
+    roofServo.write(ROOF_OPEN_ANGLE);
+  } else if (ldrValue > ROOF_LIGHT_THRESHOLD) {
+    roofServo.write(ROOF_CLOSED_ANGLE);
+  }
+  // Đúng 1000: giữ nguyên vị trí mái.
+}
+
+void updateLightAndRoof() {
+  ldrValue = analogRead(LDR_PIN);
+  lightReadingValid = true;
+  applyLightControl();
+  applyRoofControl();
+}
+
+void enableLampAuto() {
+  lampAuto = true;
+  // Lệnh riêng của đèn chỉ cập nhật đèn, không tác động servo.
+  ldrValue = analogRead(LDR_PIN);
+  lightReadingValid = true;
+  applyLightControl();
+}
+
+// ==================== QUẠT TỰ ĐỘNG ====================
+void applyFanControl() {
+  if (!fanAuto) return;
+
+  bool validTemp = !isnan(temperature);
+  bool validHum  = !isnan(humidity);
+
+  if ((validTemp && temperature >= TEMP_FAN_ON) ||
+      (validHum && humidity > HUM_FAN_ON)) {
+    setFan(true);
+
+  } else if (validTemp && validHum &&
+             temperature <= TEMP_FAN_OFF &&
+             humidity <= HUM_FAN_OFF) {
+    setFan(false);
+  }
+
+  // Vùng trễ hoặc thiếu dữ liệu cần thiết:
+  // giữ nguyên trạng thái quạt.
+}
+
+void updateClimate() {
+  temperature = dht.readTemperature();
+  humidity = dht.readHumidity();
+
+  applyFanControl();
+}
+
+void enableFanAuto() {
+  fanAuto = true;
+  applyFanControl();
+}
+
+// ==================== NHẬN LỆNH ====================
+void handleCommand(String cmd, unsigned long now) {
+  cmd.trim();
+
+  if (cmd == "PUMP_ON") {
+    // Bật bơm liên tục bằng tay.
+    pumpAuto = false;
+    irrigationActive = false;
+    setPump(true);
+
+  } else if (cmd == "PUMP_OFF" || cmd == "PUMP_AUTO") {
+    // Trả bơm về tự động.
+    enablePumpAuto(now);
+
+  } else if (cmd == "PUMP_STOP") {
+    // Tắt hẳn bơm và giữ thủ công.
+    pumpAuto = false;
+    irrigationActive = false;
+    setPump(false);
+    pumpTimer = now;
+
+  } else if (cmd == "LAMP_ON") {
+    // Bật đèn thủ công.
+    lampAuto = false;
+    setLamp(true);
+
+  } else if (cmd == "LAMP_OFF" || cmd == "LAMP_AUTO") {
+    // Trả đèn về tự động theo ánh sáng.
+    enableLampAuto();
+
+  } else if (cmd == "LAMP_STOP") {
+    // Tắt hẳn đèn và giữ thủ công.
+    lampAuto = false;
+    setLamp(false);
+
+  } else if (cmd == "FAN_ON") {
+    // Bật quạt thủ công.
+    fanAuto = false;
+    setFan(true);
+
+  } else if (cmd == "FAN_OFF" || cmd == "FAN_AUTO") {
+    // Trả quạt về tự động.
+    enableFanAuto();
+
+  } else if (cmd == "FAN_STOP") {
+    // Tắt hẳn quạt và giữ thủ công.
+    fanAuto = false;
+    setFan(false);
+
+  } else if (cmd == "ROOF_OPEN") {
+    roofAuto = false;
+    roofServo.write(ROOF_OPEN_ANGLE);
+
+  } else if (cmd == "ROOF_CLOSE") {
+    roofAuto = false;
+    roofServo.write(ROOF_CLOSED_ANGLE);
+
+  } else if (cmd == "ALL_AUTO") {
+    roofAuto = true;
+    enablePumpAuto(now);
+    enableLampAuto();
+    applyRoofControl();
+    enableFanAuto();
+  }
+}
+
+void receiveCommands() {
+  int count = 0;
+
+  // Giới hạn xử lý mỗi lượt để không chặn vòng lặp.
+  while (Serial2.available() && count < 64) {
+    char c = Serial2.read();
+    count++;
+
+    if (c == '\n') {
+      if (!commandOverflow && commandBuffer.length() > 0) {
+        handleCommand(commandBuffer, millis());
+      }
+
+      commandBuffer = "";
+      commandOverflow = false;
+
+    } else if (c != '\r' && !commandOverflow) {
+      if (commandBuffer.length() < 64) {
+        commandBuffer += c;
+      } else {
+        // Bỏ dòng quá dài, chờ ký tự xuống dòng.
+        commandBuffer = "";
+        commandOverflow = true;
+      }
+    }
+  }
+}
+
+// ==================== GỬI DỮ LIỆU ====================
+void sendData() {
+  String tempText = isnan(temperature)
+                      ? String("null") : String(temperature, 1);
+
+  String humText = isnan(humidity)
+                      ? String("null") : String(humidity, 1);
+
+  String json;
+  json.reserve(100);
+
+  json = "{\"temp\":";
+  json += tempText;
+  json += ",\"hum\":";
+  json += humText;
+  json += ",\"soil\":";
+  json += String(soilPercent);
+  json += ",\"ldr\":";
+  json += String(ldrValue);
+  json += "}\n";
+
+  Serial2.print(json);
+}
+
+// ==================== LCD ====================
+void printLcdLine(byte row, String text) {
+  if (text.length() > 16) {
+    text = text.substring(0, 16);
+  }
+
+  while (text.length() < 16) {
+    text += ' ';
+  }
+
+  lcd.setCursor(0, row);
+  lcd.print(text);
+}
+
+void updateLcd() {
+  // Dòng 1: nhiệt độ, độ ẩm và trạng thái QUẠT.
+  // A1 = tự động bật, A0 = tự động tắt.
+  // M1 = thủ công bật, M0 = thủ công tắt.
+  String line = "T:";
+  line += isnan(temperature)
+            ? String("--") : String(temperature, 1);
+
+  line += " H:";
+  line += isnan(humidity)
+            ? String("--") : String(humidity, 0);
+
+  if (line.length() > 13) {
+    line = line.substring(0, 13);
+  }
+
+  while (line.length() < 14) {
+    line += ' ';
+  }
+
+  line += (fanAuto ? "A" : "M");
+  line += (fanOn ? "1" : "0");
+  printLcdLine(0, line);
+
+  // Dòng 2: độ ẩm đất, ADC ánh sáng LDR và trạng thái BƠM.
+  // R là ADC LDR (0–4095), không phải lux; cập nhật theo lần đọc mỗi 1 giây.
+  line = "S:";
+  line += String(soilPercent);
+  line += "% R:";
+  line += String(ldrValue);
+
+  if (line.length() > 13) {
+    line = line.substring(0, 13);
+  }
+
+  while (line.length() < 14) {
+    line += ' ';
+  }
+
+  line += (pumpAuto ? "A" : "M");
+  line += (pumpOn ? "1" : "0");
+  printLcdLine(1, line);
+}
+
+// ==================== KHỞI TẠO ====================
+void setup() {
+  pinMode(LAMP_PIN, OUTPUT);
+  pinMode(PUMP_PIN, OUTPUT);
+  pinMode(FAN_PIN, OUTPUT);
+
+  setLamp(false);
+  setPump(false);
+  setFan(false);
+
+  roofServo.attach(SERVO_PIN);
+  roofServo.write(ROOF_OPEN_ANGLE);
+
+  lcd.init();
+  lcd.backlight();
+  printLcdLine(0, "CA CHUA SMART");
+  printLcdLine(1, "DANG KHOI DONG");
+
+  analogReadResolution(12);
+  dht.begin();
+
+  for (int i = 0; i < NUM_READINGS; i++) {
+    soilReadings[i] = analogRead(SOIL_PIN);
+    totalSoil += soilReadings[i];
+  }
+
+  smoothRawSoil = totalSoil / NUM_READINGS;
+
+  soilPercent = constrain(
+    map(smoothRawSoil, SOIL_AIR_VAL, SOIL_WATER_VAL, 0, 100),
+    0, 100
+  );
+
+  Serial2.begin(115200);
+  commandBuffer.reserve(64);
+
+  pumpTimer = millis();
+
+  // Áp dụng điều khiển ánh sáng ngay khi khởi động.
+  updateLightAndRoof();
+}
+
+// ==================== CHƯƠNG TRÌNH CHÍNH ====================
+void loop() {
+  receiveCommands();
+  unsigned long now = millis();
+
+  if (now - lastFastRead >= FAST_INTERVAL) {
+    lastFastRead = now;
+    updateSoil();
+  }
+
+  updateAutomaticPump(now);
+
+  if (now - lastDhtRead >= DHT_INTERVAL) {
+    lastDhtRead = now;
+    updateClimate();
+  }
+
+  if (now - lastSend >= SEND_INTERVAL) {
+    lastSend = now;
+    updateLightAndRoof();
+    sendData();
+  }
+
+  if (now - lastLcd >= LCD_INTERVAL) {
+    lastLcd = now;
+    updateLcd();
+  }
+}

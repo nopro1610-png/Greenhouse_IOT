@@ -1,0 +1,301 @@
+#include <WiFi.h>
+#include <FirebaseESP32.h>
+#include <ArduinoJson.h>
+#include <math.h>
+
+#define WIFI_SSID       "sonprovjp123"
+#define WIFI_PASSWORD   "16102005"
+#define FIREBASE_API_KEY "AIzaSyAAPwlYPlyI8IOYCq9Y8CGyGen8hwItVbc"
+#define FIREBASE_DATABASE_URL "https://do-an-2-111f8-default-rtdb.asia-southeast1.firebasedatabase.app"
+#define FIREBASE_USER_EMAIL    "doan2nhakinh@gmail.com"
+#define FIREBASE_USER_PASSWORD "@khongbietdegi2005"
+
+// ESP32 chỉ chuyển lệnh và dữ liệu. STM32 tự xử lý các ngưỡng và chu kỳ bơm.
+// Mái thủ công dùng ROOF_OPEN/ROOF_CLOSE; ALL_AUTO trả mái về theo ánh sáng.
+// STM32 chưa gửi trạng thái đầu ra; ESP32 không suy đoán trạng thái thiết bị.
+const char *GREENHOUSE_PATH = "/greenhouse";
+const char *MODE_MANUAL_VALUE = "manual";
+const char *MODE_AUTO_VALUE = "auto";
+
+// GPIO16 RX <- STM32 PA2 TX; GPIO17 TX -> STM32 PA3 RX; nối chung GND.
+const int STM32_RX_PIN = 16;
+const int STM32_TX_PIN = 17;
+const unsigned long STM32_BAUD = 115200;
+
+const char *CMD_FAN_ON = "FAN_ON";
+const char *CMD_FAN_STOP = "FAN_STOP";
+const char *CMD_LIGHT_ON = "LAMP_ON";
+const char *CMD_LIGHT_STOP = "LAMP_STOP";
+const char *CMD_PUMP_ON = "PUMP_ON";
+const char *CMD_PUMP_STOP = "PUMP_STOP";
+const char *CMD_ALL_AUTO = "ALL_AUTO";
+const char *CMD_ROOF_OPEN = "ROOF_OPEN";
+const char *CMD_ROOF_CLOSE = "ROOF_CLOSE";
+
+FirebaseData firebaseData;
+FirebaseAuth auth;
+FirebaseConfig config;
+
+const unsigned long APP_READ_INTERVAL = 1000;
+const unsigned long SENSOR_SEND_INTERVAL = 2000;
+const unsigned long COMMAND_RESYNC_INTERVAL = 10000;
+const unsigned long SENSOR_MAX_AGE = 10000;
+const unsigned long WIFI_RETRY_INTERVAL = 15000;
+
+unsigned long lastAppRead = 0;
+unsigned long lastSensorSend = 0;
+unsigned long lastCommandSync = 0;
+unsigned long lastSensorReceived = 0;
+unsigned long lastWifiRetry = 0;
+
+bool commandStateInitialized = false;
+String previousMode = "";
+bool previousFan = false;
+bool previousLight = false;
+bool previousPump = false;
+bool previousRoof = false;
+bool roofStateInitialized = false;
+
+String uartBuffer;
+bool discardUartLine = false;
+const size_t MAX_UART_LINE_LENGTH = 512;
+
+float latestTemperature = NAN;
+float latestHumidity = NAN;
+int latestSoil = 0;
+int latestLdr = 0;
+bool temperatureValid = false;
+bool humidityValid = false;
+bool sensorDataPending = false;
+
+void sendCommandToSTM32(const char *command) {
+  Serial2.print(command);
+  Serial2.write('\n');
+  Serial.print("[ESP32 -> STM32] ");
+  Serial.println(command);
+}
+
+void processSensorLine(const String &line) {
+  StaticJsonDocument<512> doc;
+  DeserializationError error = deserializeJson(doc, line);
+  if (error) {
+    Serial.print("[UART] JSON lỗi: ");
+    Serial.println(error.c_str());
+    return;
+  }
+
+  // STM32 gửi {"temp":number|null,"hum":number|null,"soil":int,"ldr":int}.
+  // DHT lỗi vẫn nhận soil/ldr; không biến null thành 0.
+  if (!doc.containsKey("temp") || !doc.containsKey("hum") ||
+      (!doc["temp"].isNull() && !doc["temp"].is<float>()) ||
+      (!doc["hum"].isNull() && !doc["hum"].is<float>()) ||
+      !doc["soil"].is<int>() || !doc["ldr"].is<int>()) {
+    Serial.println("[UART] Khung dữ liệu không đúng định dạng STM32");
+    return;
+  }
+
+  int soil = doc["soil"].as<int>();
+  int ldr = doc["ldr"].as<int>();
+  if (soil < 0 || soil > 100 || ldr < 0 || ldr > 4095) {
+    Serial.println("[UART] soil/ldr ngoài khoảng hợp lệ");
+    return;
+  }
+
+  latestTemperature = doc["temp"].isNull() ? NAN : doc["temp"].as<float>();
+  latestHumidity = doc["hum"].isNull() ? NAN : doc["hum"].as<float>();
+  temperatureValid = isfinite(latestTemperature);
+  humidityValid = isfinite(latestHumidity);
+  latestSoil = soil;
+  latestLdr = ldr;
+  lastSensorReceived = millis();
+  sensorDataPending = true;
+
+  Serial.print("[STM32] T=");
+  if (temperatureValid) Serial.print(latestTemperature, 1);
+  else Serial.print("null");
+  Serial.print(" H=");
+  if (humidityValid) Serial.print(latestHumidity, 1);
+  else Serial.print("null");
+  Serial.printf(" Soil=%d%% LDR=%d\n", latestSoil, latestLdr);
+}
+
+void receiveFromSTM32() {
+  // Giới hạn mỗi lượt, tránh chiếm hết vòng lặp khi UART có nhiễu liên tục.
+  size_t count = 0;
+  while (Serial2.available() > 0 && count < 2048) {
+    char c = (char)Serial2.read();
+    ++count;
+    if (c == '\r') continue;
+    if (c == '\n') {
+      if (!discardUartLine && uartBuffer.length() > 0) {
+        processSensorLine(uartBuffer);
+      }
+      uartBuffer = "";
+      discardUartLine = false;
+    } else if (!discardUartLine) {
+      if (uartBuffer.length() < MAX_UART_LINE_LENGTH) {
+        uartBuffer += c;
+      } else {
+        uartBuffer = "";
+        discardUartLine = true;
+      }
+    }
+  }
+}
+
+void uploadSensorData() {
+  if (!sensorDataPending) return;
+  if (millis() - lastSensorReceived > SENSOR_MAX_AGE) {
+    sensorDataPending = false;
+    return;
+  }
+
+  FirebaseJson data;
+  // Không ghi trường DHT lỗi: Firebase giữ số hợp lệ trước đó, KHÔNG phải
+  // số đo mới. App hiện tại chưa có báo cảm biến lỗi/thời gian cập nhật riêng.
+  if (temperatureValid) data.set("temperature", latestTemperature);
+  if (humidityValid) data.set("humidity", latestHumidity);
+  data.set("soilMoisture", latestSoil);
+  // LDR chỉ dùng để theo dõi trên Serial; giữ schema Firebase hiện tại.
+  // Không ghi fan/light/pump/roof/mode vì đó là các nhánh lệnh của app.
+  if (Firebase.updateNode(firebaseData, GREENHOUSE_PATH, data)) {
+    sensorDataPending = false;
+  } else {
+    Serial.print("[Firebase] Lỗi gửi cảm biến: ");
+    Serial.println(firebaseData.errorReason());
+  }
+}
+
+void applyAppCommands(const String &mode, bool fan, bool light, bool pump,
+                      unsigned long now) {
+  if (mode != MODE_MANUAL_VALUE && mode != MODE_AUTO_VALUE) return;
+  bool modeChanged = !commandStateInitialized || mode != previousMode;
+  bool resync = modeChanged || now - lastCommandSync >= COMMAND_RESYNC_INTERVAL;
+
+  if (mode == MODE_AUTO_VALUE) {
+    // ALL_AUTO đã có trong STM32; enablePumpAuto không reset chu kỳ nếu đã auto.
+    if (resync) sendCommandToSTM32(CMD_ALL_AUTO);
+  } else {
+    // STM32 không có chế độ manual chung. Từng lệnh ON/STOP đặt thiết bị đó
+    // sang thủ công. Tuyệt đối không dùng *_OFF: các lệnh đó trả về AUTO.
+    if (resync || fan != previousFan) {
+      sendCommandToSTM32(fan ? CMD_FAN_ON : CMD_FAN_STOP);
+    }
+    if (resync || light != previousLight) {
+      sendCommandToSTM32(light ? CMD_LIGHT_ON : CMD_LIGHT_STOP);
+    }
+    if (resync || pump != previousPump) {
+      sendCommandToSTM32(pump ? CMD_PUMP_ON : CMD_PUMP_STOP);
+    }
+    previousFan = fan;
+    previousLight = light;
+    previousPump = pump;
+  }
+  if (resync) lastCommandSync = now;
+  previousMode = mode;
+  commandStateInitialized = true;
+}
+
+// Xử lý mái riêng để dữ liệu roof lỗi/thiếu không chặn quạt, đèn và bơm.
+void applyRoofCommand(bool roofOpen, bool resync) {
+  if (!roofStateInitialized || resync || roofOpen != previousRoof) {
+    sendCommandToSTM32(roofOpen ? CMD_ROOF_OPEN : CMD_ROOF_CLOSE);
+  }
+  previousRoof = roofOpen;
+  roofStateInitialized = true;
+}
+
+void readAppCommands() {
+  if (!Firebase.getJSON(firebaseData, GREENHOUSE_PATH)) {
+    Serial.print("[Firebase] Lỗi đọc lệnh: ");
+    Serial.println(firebaseData.errorReason());
+    return;
+  }
+  FirebaseJson *firebaseJson = firebaseData.jsonObjectPtr();
+  if (firebaseJson == nullptr) return;
+  String rawJson;
+  firebaseJson->toString(rawJson, false);
+
+  StaticJsonDocument<2048> doc;
+  DeserializationError error = deserializeJson(doc, rawJson);
+  if (error || !doc["mode"].is<const char *>()) {
+    Serial.println("[Firebase] Thiếu mode hoặc JSON lỗi");
+    return;
+  }
+  String mode = doc["mode"].as<String>();
+  if (mode != MODE_MANUAL_VALUE && mode != MODE_AUTO_VALUE) {
+    Serial.println("[Firebase] mode phải là manual hoặc auto");
+    return;
+  }
+  // Không dùng roof làm điều kiện chặn các lệnh quạt, đèn và bơm.
+  if (mode == MODE_MANUAL_VALUE &&
+      (!doc["fan"].is<bool>() || !doc["light"].is<bool>() || !doc["pump"].is<bool>())) {
+    Serial.println("[Firebase] Manual cần fan/light/pump kiểu Boolean");
+    return;
+  }
+  // Mỗi lần đồng bộ lại đều dựa trên lần đọc Firebase thành công mới nhất.
+  // Gửi lại sau 10 giây giúp STM32 nhận lại chế độ nếu reset riêng hoặc mất lệnh.
+  // Giao thức STM32 hiện chưa có ACK, nên đây không phải xác nhận đã thực thi.
+  unsigned long now = millis();
+  if (mode == MODE_AUTO_VALUE) {
+    roofStateInitialized = false;
+  } else if (doc["roof"].is<bool>()) {
+    bool resync = !commandStateInitialized || mode != previousMode ||
+                  now - lastCommandSync >= COMMAND_RESYNC_INTERVAL;
+    applyRoofCommand(doc["roof"].as<bool>(), resync);
+  }
+  applyAppCommands(mode, doc["fan"].as<bool>(), doc["light"].as<bool>(),
+                   doc["pump"].as<bool>(), now);
+}
+
+void setup() {
+  Serial.begin(115200);
+  Serial2.setRxBufferSize(4096);
+  Serial2.begin(STM32_BAUD, SERIAL_8N1, STM32_RX_PIN, STM32_TX_PIN);
+  uartBuffer.reserve(MAX_UART_LINE_LENGTH);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  lastWifiRetry = millis();
+  // Không chờ Wi-Fi bằng vòng while và không reset ESP khi mất mạng.
+  config.api_key = FIREBASE_API_KEY;
+  config.database_url = FIREBASE_DATABASE_URL;
+  auth.user.email = FIREBASE_USER_EMAIL;
+  auth.user.password = FIREBASE_USER_PASSWORD;
+  Firebase.begin(&config, &auth);
+  Firebase.reconnectWiFi(true);
+}
+
+void loop() {
+  // Vẫn nhận UART khi mất Wi-Fi/Firebase.
+  receiveFromSTM32();
+  if (WiFi.status() != WL_CONNECTED) {
+    commandStateInitialized = false;
+    if (millis() - lastWifiRetry >= WIFI_RETRY_INTERVAL) {
+      lastWifiRetry = millis();
+      WiFi.reconnect();
+    }
+    delay(1);
+    return;
+  }
+  if (!Firebase.ready()) {
+    commandStateInitialized = false;
+    delay(1);
+    return;
+  }
+  receiveFromSTM32();
+
+  // Đọc lệnh trước, rồi mới gửi cảm biến.
+  if (millis() - lastAppRead >= APP_READ_INTERVAL) {
+    lastAppRead = millis();
+    readAppCommands();
+    receiveFromSTM32();
+  }
+  if (millis() - lastSensorSend >= SENSOR_SEND_INTERVAL) {
+    lastSensorSend = millis();
+    uploadSensorData();
+    receiveFromSTM32();
+  }
+  delay(1);
+}
